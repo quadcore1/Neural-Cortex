@@ -91,6 +91,12 @@ func run(args: Args, modelURL: URL) async throws {
     let loader = try GGUFLoader(url: modelURL)
     let (cortex, tokenizer) = try loader.load(gpuCoord: gpuCoord)
 
+    // Warm the GPU weight-buffer cache now, while the user is reading the
+    // banner — not silently on the first chat message. This is the fix for
+    // the "5 minute preload" issue: weights get uploaded to GPU exactly once,
+    // here, instead of being re-uploaded on every token afterward.
+    await cortex.preloadWeights()
+
     var pattern           = FiringPattern()
     pattern.temperature   = args.temperature
     pattern.topK          = args.topK

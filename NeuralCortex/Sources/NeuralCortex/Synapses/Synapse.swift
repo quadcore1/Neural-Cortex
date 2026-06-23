@@ -11,12 +11,14 @@ public final class Synapse: @unchecked Sendable {
     public var inFeatures:  Int { tensor.shape.cols }
 
     private let lock = NSLock()
-    private var gpuBuffers: [UInt64: MTLBuffer] = [:]
+    private var gpuBuffers:    [UInt64: MTLBuffer] = [:]   // dequantised F32 (for matMulTiled / unquantised tensors)
+    private var rawGPUBuffers: [UInt64: MTLBuffer] = [:]   // raw quantised bytes (for matVecQ4/Q8 — no CPU dequant)
 
     public init(name: String, tensor: Tensor, bias: Tensor? = nil) {
         self.name = name; self.tensor = tensor; self.bias = bias
     }
 
+    /// Cached dequantised-F32 GPU buffer. Uploaded once per device, reused after.
     public func gpuBuffer(on dev: NeuralDevice) -> MTLBuffer? {
         let id = dev.device.registryID
         lock.lock(); defer { lock.unlock() }
@@ -24,6 +26,24 @@ public final class Synapse: @unchecked Sendable {
         let b = autoreleasepool { dev.buffer(floats: tensor.floats) }
         if let b = b { gpuBuffers[id] = b }
         return b
+    }
+
+    /// Cached raw-quantised-bytes GPU buffer (Q4_0/Q4_K/Q8_0). Uploaded once per device.
+    /// No CPU-side dequantisation — the GPU kernel reads packed nibbles/bytes directly.
+    public func rawGPUBuffer(on dev: NeuralDevice) -> MTLBuffer? {
+        let id = dev.device.registryID
+        lock.lock(); defer { lock.unlock() }
+        if let b = rawGPUBuffers[id] { return b }
+        let b = autoreleasepool { dev.buffer(data: tensor.rawBytes) }
+        if let b = b { rawGPUBuffers[id] = b }
+        return b
+    }
+
+    /// Returns the correct cached GPU buffer for this weight: raw quantised bytes
+    /// for Q4/Q8 tensors (read directly by the quantised kernels), or dequantised
+    /// F32 for everything else. Always cached — never re-uploads on repeat calls.
+    public func weightBuffer(on dev: NeuralDevice) -> MTLBuffer? {
+        tensor.dtype.isQuantised ? rawGPUBuffer(on: dev) : gpuBuffer(on: dev)
     }
 
     public func forward(x: [Float]) -> [Float] {

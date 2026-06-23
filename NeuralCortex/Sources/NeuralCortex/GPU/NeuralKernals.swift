@@ -192,6 +192,21 @@ public final class NeuralKernals: Sendable {
             return try await matVecMul(W: try upload(tensor.floats), x: x, rows: rows, cols: cols)
         }
     }
+
+    /// Same dispatch as matVec(tensor:), but takes an ALREADY-UPLOADED weight buffer
+    /// (e.g. from Synapse.weightBuffer(on:)) — avoids re-uploading the same weights
+    /// to the GPU on every single token. This is the hot-path version.
+    public func matVec(weightBuffer: MTLBuffer, dtype: TensorDType, x: MTLBuffer,
+                       rows: Int, cols: Int) async throws -> MTLBuffer {
+        switch dtype {
+        case .q4_0, .q4_K:
+            return try await matVecQ4(W_q4: weightBuffer, x: x, rows: rows, cols: cols)
+        case .q8_0, .q8_1:
+            return try await matVecQ8(W_q8: weightBuffer, x: x, rows: rows, cols: cols)
+        default:
+            return try await matVecMul(W: weightBuffer, x: x, rows: rows, cols: cols)
+        }
+    }
     public func flashAttention(Q: MTLBuffer, K: MTLBuffer, V: MTLBuffer, seqLen: Int, kvLen: Int,
                                headDim: Int, headIdx: Int) async throws -> MTLBuffer {
         let out = try alloc(floats: seqLen * headDim)
