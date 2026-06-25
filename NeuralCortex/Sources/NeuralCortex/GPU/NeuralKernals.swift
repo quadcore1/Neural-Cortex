@@ -25,7 +25,7 @@ public final class NeuralKernals: Sendable {
         self.device = device
         self.pso    = PSO(lib: device.library, dev: device.device)
         await withTaskGroup(of: Void.self) { g in
-            for n in ["matVecMul","matVecQ4","matVecQ8","rmsNorm",
+            for n in ["matVecMul","matVecQ4","matVecQ8","matVecQ4K","matVecQ6K","rmsNorm",
                       "residualAdd","siluGate","flashAttention",
                       "fusedResidualRMSNorm","softmax","embeddingLookup"] {
                 g.addTask { _ = try? await self.pso.get(n) }
@@ -182,14 +182,55 @@ public final class NeuralKernals: Sendable {
         try await enc1D("matVecQ8", bufs: [W_q8, x, out, dBuf], threads: rows)
         return out
     }
+    public func matVecQ4K(W_q4k: MTLBuffer, x: MTLBuffer, rows: Int, cols: Int) async throws -> MTLBuffer {
+        let out = try alloc(floats: rows)
+        var dims = SIMD2<UInt32>(UInt32(rows), UInt32(cols)); let dBuf = try scalar(&dims)
+        try await enc1D("matVecQ4K", bufs: [W_q4k, x, out, dBuf], threads: rows)
+        return out
+    }
+    public func matVecQ6K(W_q6k: MTLBuffer, x: MTLBuffer, rows: Int, cols: Int) async throws -> MTLBuffer {
+        let out = try alloc(floats: rows)
+        var dims = SIMD2<UInt32>(UInt32(rows), UInt32(cols)); let dBuf = try scalar(&dims)
+        try await enc1D("matVecQ6K", bufs: [W_q6k, x, out, dBuf], threads: rows)
+        return out
+    }
     public func matVec(tensor: Tensor, x: MTLBuffer, rows: Int, cols: Int) async throws -> MTLBuffer {
         switch tensor.dtype {
-        case .q4_0, .q4_K:
+        case .q4_0:
             return try await matVecQ4(W_q4: try upload(data: tensor.rawBytes), x: x, rows: rows, cols: cols)
+        case .q4_K:
+            return try await matVecQ4K(W_q4k: try upload(data: tensor.rawBytes), x: x, rows: rows, cols: cols)
+        case .q6_K:
+            return try await matVecQ6K(W_q6k: try upload(data: tensor.rawBytes), x: x, rows: rows, cols: cols)
         case .q8_0, .q8_1:
             return try await matVecQ8(W_q8: try upload(data: tensor.rawBytes), x: x, rows: rows, cols: cols)
         default:
             return try await matVecMul(W: try upload(tensor.floats), x: x, rows: rows, cols: cols)
+        }
+    }
+
+    /// Same dispatch as matVec(tensor:), but takes an ALREADY-UPLOADED weight
+    /// buffer (e.g. from Synapse.weightBuffer(on:)) — avoids re-uploading the
+    /// same weights to the GPU on every single token. This is the hot path.
+    /// dtype determines which kernel reads the buffer's byte layout:
+    ///   .q4_0          → matVecQ4   (simple 32-elem block, single scale)
+    ///   .q4_K          → matVecQ4K  (256-elem superblock, 8 packed sub-scales)
+    ///   .q6_K          → matVecQ6K  (256-elem superblock, 6-bit + 2-bit split)
+    ///   .q8_0/.q8_1    → matVecQ8   (32-elem block, int8 + scale)
+    ///   anything else  → matVecMul  (plain F32 dot product)
+    public func matVec(weightBuffer: MTLBuffer, dtype: TensorDType, x: MTLBuffer,
+                       rows: Int, cols: Int) async throws -> MTLBuffer {
+        switch dtype {
+        case .q4_0:
+            return try await matVecQ4(W_q4: weightBuffer, x: x, rows: rows, cols: cols)
+        case .q4_K:
+            return try await matVecQ4K(W_q4k: weightBuffer, x: x, rows: rows, cols: cols)
+        case .q6_K:
+            return try await matVecQ6K(W_q6k: weightBuffer, x: x, rows: rows, cols: cols)
+        case .q8_0, .q8_1:
+            return try await matVecQ8(W_q8: weightBuffer, x: x, rows: rows, cols: cols)
+        default:
+            return try await matVecMul(W: weightBuffer, x: x, rows: rows, cols: cols)
         }
     }
     public func flashAttention(Q: MTLBuffer, K: MTLBuffer, V: MTLBuffer, seqLen: Int, kvLen: Int,

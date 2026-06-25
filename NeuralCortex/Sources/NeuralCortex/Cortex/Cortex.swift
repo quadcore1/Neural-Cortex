@@ -113,6 +113,52 @@ public final class Cortex: @unchecked Sendable {
         return k
     }
 
+    /// Proactively uploads every layer's weights to its assigned GPU and caches
+    /// the resulting MTLBuffers on each Synapse. Without this, the FIRST chat
+    /// message would silently re-upload all ~4GB of weights to the GPU on every
+    /// single token (since nothing would be cached yet), which is what made
+    /// "preloading" feel like it took minutes. Call this once right after the
+    /// model loads — it parallelises across both FirePro D700s.
+    public func preloadWeights() async {
+        guard gpuCoord != nil else { return }
+        let t0 = Date()
+        let total = clusters.count
+        Swift.print("📦 Preloading weights to GPU (both FirePro D700s)…")
+
+        let progress = ProgressCounter(total: total)
+        await withTaskGroup(of: Void.self) { group in
+            for (i, cluster) in clusters.enumerated() {
+                group.addTask { [weak self] in
+                    guard let self = self,
+                          let k = await self.kernals(forLayer: i) else { return }
+                    // Each call here either uploads-and-caches (first time) or
+                    // returns the already-cached buffer (no-op on repeat).
+                    _ = cluster.attention.wQ.weightBuffer(on: k.device)
+                    _ = cluster.attention.wK.weightBuffer(on: k.device)
+                    _ = cluster.attention.wV.weightBuffer(on: k.device)
+                    _ = cluster.attention.wO.weightBuffer(on: k.device)
+                    _ = cluster.ffn.wGate.weightBuffer(on: k.device)
+                    _ = cluster.ffn.wUp.weightBuffer(on: k.device)
+                    _ = cluster.ffn.wDown.weightBuffer(on: k.device)
+
+                    let n = await progress.increment()
+                    if n % 8 == 0 || n == total {
+                        Swift.print("   GPU cache: \(n)/\(total) layers")
+                    }
+                }
+            }
+        }
+        let ms = -t0.timeIntervalSinceNow * 1_000
+        Swift.print("   ✓ Preload complete in \(String(format: "%.1f", ms / 1_000))s")
+    }
+
+    private actor ProgressCounter {
+        private var done = 0
+        private let total: Int
+        init(total: Int) { self.total = total }
+        func increment() -> Int { done += 1; return done }
+    }
+
     public func makeKVCache() -> KVCache {
         KVCache(maxSeqLen: config.maxSeqLen, nLayers: config.nLayers,
                 nKVHeads: config.nKVHeads, headDim: config.headDim)
